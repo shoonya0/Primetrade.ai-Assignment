@@ -1,0 +1,184 @@
+# =============================================================================
+# Assignment full stack — MySQL, Redis, FastAPI backend, Vite+nginx frontend, Jaeger
+#
+# **MySQL and Redis are optional here** if you already run them on the host
+# (e.g. localhost:3306 and localhost:6379). In that case, point `DATABASE_URL` and
+# `REDIS_HOST` in `.env` at localhost, run the backend and frontend on the host
+# (see README.md → Local Development Setup), and skip or stop the `mysql` /
+# `redis` services below.
+#
+# To run **only Jaeger** (tracing UI) while using local DB/cache:
+#   docker compose up -d jaeger
+#   # UI: http://localhost:16686 — set OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:6831
+#
+# Full Docker quick start:
+#   cp .env.example .env
+#   # Edit .env — JWT_SECRET_KEY; for in-network services use DATABASE_URL with host
+#   # `mysql` and align MYSQL_ROOT_PASSWORD / REDIS with your choices.
+#   docker compose up -d --build
+#
+# **Disabling bundled MySQL/Redis:** use a Compose override or run selected services,
+# e.g. `docker compose up -d backend frontend jaeger` after local DB/Redis are up,
+# or `docker compose up -d jaeger` for tracing only.
+#
+# Database migrations:
+#   # Already run automatically on backend container start (alembic upgrade head).
+#   # Manual one-off:
+#   docker compose run --rm backend alembic upgrade head
+#   docker compose run --rm backend alembic current
+#   docker compose run --rm backend alembic history
+#
+# =============================================================================
+
+name: assignment
+
+networks:
+  assignment_internal:
+    driver: bridge
+
+volumes:
+  mysql_data:
+  redis_data:
+
+services:
+  # ---------------------------------------------------------------------------
+  # MySQL — primary datastore (persistent volume)
+  # Optional if you use a local MySQL 8 instance on localhost:3306 (see README).
+  # ---------------------------------------------------------------------------
+  mysql:
+    image: mysql:8.0
+    container_name: assignment-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD in .env}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-assignment}
+    ports:
+      - "${MYSQL_PORT:-3306}:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    networks:
+      - assignment_internal
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ---------------------------------------------------------------------------
+  # Redis — cache / rate limiting backend
+  # Optional if you use local Redis on localhost:6379 (see README).
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: assignment-redis
+    restart: unless-stopped
+    # AOF persistence; add --requirepass via command override if you enable REDIS_PASSWORD
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_HOST_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - assignment_internal
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ---------------------------------------------------------------------------
+  # Jaeger — tracing UI + OTLP collector (all-in-one)
+  # ---------------------------------------------------------------------------
+  jaeger:
+    image: jaegertracing/all-in-one:1.53
+    container_name: assignment-jaeger
+    restart: unless-stopped
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "${JAEGER_UI_PORT:-16686}:16686"
+      - "${JAEGER_OTLP_GRPC_PORT:-4317}:4317"
+    networks:
+      - assignment_internal
+    # Query UI on 16686. If this stays unhealthy, the image may lack wget (distroless);
+    # remove the healthcheck block or verify manually at http://localhost:16686
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:16686/"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+
+  # ---------------------------------------------------------------------------
+  # Backend — FastAPI + Alembic (migrations on startup)
+  # ---------------------------------------------------------------------------
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: assignment-backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # DATABASE_URL in `.env` must use hostname `mysql` (not localhost) when the DB runs
+      # in this Compose stack; use localhost only when the API runs on the host.
+      HOST: ${HOST:-0.0.0.0}
+      PORT: ${PORT:-8000}
+      DATABASE_URL: ${DATABASE_URL}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      REDIS_DB: ${REDIS_DB:-0}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?set JWT_SECRET_KEY in .env (min 32 chars)}
+      # CORS_ORIGINS: set JSON array in `.env` if needed (see .env.example).
+      # App uses Jaeger thrift agent; internal UDP port 6831 (not OTLP 4317).
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://jaeger:6831}
+      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-assignment-api}
+      OTEL_ENABLED: ${OTEL_ENABLED:-true}
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - assignment_internal
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+  # ---------------------------------------------------------------------------
+  # Frontend — static SPA via nginx (host port 3000 -> container 80)
+  # ---------------------------------------------------------------------------
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
+    container_name: assignment-frontend
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_PORT:-3000}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - assignment_internal
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
